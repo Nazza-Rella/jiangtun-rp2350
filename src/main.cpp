@@ -41,8 +41,13 @@
  * core0 deserializes serial commands and pushes them into a ring queue.
  * core1 pops one command per GameCube poll and answers the poll.
  * Every queued command is written to the GameCube at least once, so
- * short presses can no longer vanish while core1 is blocked inside
- * gamecube.write() waiting for the console to poll.
+ * short presses can no longer vanish while core1 is waiting for the
+ * console to poll.
+ *
+ * core1 picks the command *after* the console has started a poll (while
+ * the rest of the poll command is still arriving), so a command that
+ * reached core0 just before a poll is answered in that poll instead of
+ * the following one.
  */
 static mutex_t mtx;
 static constexpr size_t kQueueSize = 64;
@@ -92,16 +97,17 @@ static nthaka_button_state_t prev_home = NTHAKA_BUTTON_RELEASED;
 static uint32_t last_byte_millis = 0;
 static bool buf_pending = false;
 
-static int64_t _turnOffLED(alarm_id_t _0, void *_1)
-{
-    turnOffLED();
-    return 0;
-}
+// The LED is turned off from loop() 100 ms after the last command, instead
+// of with one alarm per command: a burst of commands would otherwise fill
+// the alarm pool, which is also needed to release the reset line.
+static bool led_on = false;
+static uint32_t led_on_millis = 0;
 
 static inline void blinkLEDAsync()
 {
     turnOnLED();
-    add_alarm_in_ms(100, _turnOffLED, nullptr, false);
+    led_on = true;
+    led_on_millis = millis();
 }
 
 static jiangtun::Command makeCommand(nthaka_gamepad_state_t &gamepad, size_t idx)
@@ -236,31 +242,37 @@ static void pushCommand(const jiangtun::Command &cmd)
     }
     else
     {
-        // Queue overflow: coalesce into the newest entry so that presses
-        // are kept (OR) and analog values reflect the latest command.
+        // Queue overflow: fold the newest entry into the one before it
+        // (OR the buttons so no press is lost, keep the newer analog
+        // values), then store this command as the newest entry.
+        // The last entry is therefore always the latest command itself:
+        // a release that arrives during an overflow must not be merged
+        // into a state that keeps the button held.
         jiangtun::Command &last = queue_[(queueHead + queueCount - 1) % kQueueSize];
-        last.report.a |= cmd.report.a;
-        last.report.b |= cmd.report.b;
-        last.report.x |= cmd.report.x;
-        last.report.y |= cmd.report.y;
-        last.report.l |= cmd.report.l;
-        last.report.r |= cmd.report.r;
-        last.report.z |= cmd.report.z;
-        last.report.start |= cmd.report.start;
-        last.report.dup |= cmd.report.dup;
-        last.report.ddown |= cmd.report.ddown;
-        last.report.dleft |= cmd.report.dleft;
-        last.report.dright |= cmd.report.dright;
-        last.report.xAxis = cmd.report.xAxis;
-        last.report.yAxis = cmd.report.yAxis;
-        last.report.cxAxis = cmd.report.cxAxis;
-        last.report.cyAxis = cmd.report.cyAxis;
-        last.report.left = cmd.report.left;
-        last.report.right = cmd.report.right;
-        if (cmd.action != jiangtun::ResetAction::Nothing)
+        jiangtun::Command &prev = queue_[(queueHead + queueCount - 2) % kQueueSize];
+        prev.report.a |= last.report.a;
+        prev.report.b |= last.report.b;
+        prev.report.x |= last.report.x;
+        prev.report.y |= last.report.y;
+        prev.report.l |= last.report.l;
+        prev.report.r |= last.report.r;
+        prev.report.z |= last.report.z;
+        prev.report.start |= last.report.start;
+        prev.report.dup |= last.report.dup;
+        prev.report.ddown |= last.report.ddown;
+        prev.report.dleft |= last.report.dleft;
+        prev.report.dright |= last.report.dright;
+        prev.report.xAxis = last.report.xAxis;
+        prev.report.yAxis = last.report.yAxis;
+        prev.report.cxAxis = last.report.cxAxis;
+        prev.report.cyAxis = last.report.cyAxis;
+        prev.report.left = last.report.left;
+        prev.report.right = last.report.right;
+        if (last.action != jiangtun::ResetAction::Nothing)
         {
-            last.action = cmd.action;
+            prev.action = last.action;
         }
+        last = cmd;
     }
     mutex_exit(&mtx);
 }
@@ -287,6 +299,12 @@ void loop()
 {
     static nthaka_gamepad_state_t out;
 
+    if (led_on && (uint32_t)(millis() - led_on_millis) >= 100)
+    {
+        turnOffLED();
+        led_on = false;
+    }
+
     // Discard a stalled partial packet so a desynced stream can recover.
     if (buf_pending && (uint32_t)(millis() - last_byte_millis) > 100)
     {
@@ -306,9 +324,17 @@ void loop()
         nthaka_buffer_state_t s = nthaka_buffer_append(&buf, (uint8_t)c, &out);
         if (s == NTHAKA_BUFFER_REJECTED)
         {
+            // The rejected byte may be the first byte of the next command
+            // (a truncated packet followed by a new one), so try it once
+            // more against an empty buffer instead of dropping it.
             nthaka_buffer_clear(&buf);
-            buf_pending = false;
-            continue;
+            s = nthaka_buffer_append(&buf, (uint8_t)c, &out);
+            if (s == NTHAKA_BUFFER_REJECTED)
+            {
+                nthaka_buffer_clear(&buf);
+                buf_pending = false;
+                continue;
+            }
         }
         if (s == NTHAKA_BUFFER_PENDING)
         {
@@ -405,28 +431,128 @@ void setup1()
     releaseReset(0, nullptr);
 }
 
+// Not declared in Bluewhale's headers.
+extern "C" void gc_report_convert(Gamecube_Report_t *report, Gamecube_Report_t *dest_report, uint8_t mode);
+
+// Answers one command from the console. Same protocol handling and same
+// response timing as Bluewhale's gc_write(), with one difference: gc_write()
+// is given the report before it starts waiting for the console, so a command
+// that arrives while it waits misses that poll. Here the head of the queue is
+// peeked after the first byte of a poll (0x40) has arrived, while its other
+// two bytes are still on the wire (about 64 us), and that command is answered
+// in this very poll.
+// Returns 0 = no input/error, 1 = init, 2 = origin, 3..5 = read.
+static uint8_t __no_inline_not_in_flash_func(answerCommand)(jiangtun::Command &cmd, bool &has_cmd)
+{
+    uint8_t ret = 0;
+
+    // After receiving the command there are at most 80us to respond.
+    uint8_t command[1];
+    uint8_t receivedBytes = gc_n64_get(PIN_GAMECUBE, command, 1, false);
+
+    // Init or reset
+    if (receivedBytes == 1 && (command[0] == 0x00 || command[0] == 0xFF))
+    {
+        busy_wait_us(3);
+        gc_n64_send(PIN_GAMECUBE, gc_data.status.raw8, 3);
+        ret = 1;
+    }
+    // Get origin or recalibrate
+    else if (receivedBytes == 1 && (command[0] == 0x41 || command[0] == 0x42))
+    {
+        busy_wait_us(3);
+        gc_n64_send(PIN_GAMECUBE, gc_data.origin.raw8, 10);
+        ret = 2;
+    }
+    // Get data
+    else if (command[0] == 0x40)
+    {
+        // Never wait for core0 inside the response window: if it holds the
+        // lock at this instant, the command simply goes out on the next poll.
+        if (!has_cmd && mutex_try_enter(&mtx, nullptr))
+        {
+            if (queueCount > 0)
+            {
+                cmd = queue_[queueHead];
+                has_cmd = true;
+            }
+            mutex_exit(&mtx);
+            if (has_cmd)
+            {
+                gc_data.report = cmd.report;
+            }
+        }
+
+        uint8_t receivedByte2[2] = {0, 0};
+        gc_n64_get(PIN_GAMECUBE, receivedByte2, 2, true);
+        Gamecube_Report_t dest_report;
+        gc_report_convert(&gc_data.report, &dest_report, receivedByte2[0]);
+        busy_wait_us(3);
+        gc_n64_send(PIN_GAMECUBE, dest_report.raw8, 8);
+        ret = 3;
+        if ((receivedByte2[1] % 4) == 0x01)
+        {
+            ret = 4;
+        }
+        else if ((receivedByte2[1] % 4) == 0x02)
+        {
+            ret = 5;
+        }
+    }
+
+    if (ret == 0)
+    {
+        // Same recovery as gc_write(): wait for up to 3 bytes + stop bit,
+        // then reset the PIO state machine.
+        busy_wait_us(130);
+        gc_n64_reset();
+    }
+
+    return ret;
+}
+
+// Same flow as CGamecubeConsole::write(): answer init -> origin -> read in a
+// row, and keep the rumble state requested by the console.
+static bool __no_inline_not_in_flash_func(answerConsole)(jiangtun::Command &cmd, bool &has_cmd)
+{
+    // Gamecube will refuse the controller if it was not initialized.
+    if (gc_data.report.origin)
+    {
+        return false;
+    }
+
+    uint8_t ret = answerCommand(cmd, has_cmd);
+    if (ret == 1)
+    {
+        ret = answerCommand(cmd, has_cmd);
+    }
+    if (ret == 2)
+    {
+        ret = answerCommand(cmd, has_cmd);
+    }
+
+    if (ret == 3 || ret == 5)
+    {
+        gc_data.status.rumble = false;
+        return true;
+    }
+    if (ret == 4)
+    {
+        gc_data.status.rumble = true;
+        return true;
+    }
+    return false;
+}
+
 void loop1()
 {
     jiangtun::Command cmd;
     bool has_cmd = false;
 
-    mutex_enter_blocking(&mtx);
-    if (queueCount > 0)
-    {
-        cmd = queue_[queueHead];
-        has_cmd = true;
-    }
-    mutex_exit(&mtx);
+    bool ok = answerConsole(cmd, has_cmd);
 
-    if (has_cmd)
-    {
-        gc_data.report = cmd.report;
-    }
-
-    bool ok = gamecube.write(gc_data);
-
-    // Advance the queue only after the report actually reached the console;
-    // on failure the same command is retried on the next poll.
+    // Advance the queue only after the report actually reached the console.
+    // has_cmd is set only when a poll was answered with the queued command.
     if (!ok || !has_cmd)
     {
         return;
